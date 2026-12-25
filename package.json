@@ -1,0 +1,12 @@
+{
+  "name": "meta-tax",
+  "productName": "MT5 Steuer",
+  "version": "1.0.0",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "build": "electron-packager . \"MT5 Steuer\" --platform=darwin --out=dist --overwrite --ignore=\"^/dist\" --ignore=\"\\.xlsx$\""
+  },
+  "dependencies": { "exceljs": "^4.4.0", "jszip": "^3.10.1" },
+  "devDependencies": { "@electron/packager": "^18.3.6", "electron": "^45.8.2" }
+}
