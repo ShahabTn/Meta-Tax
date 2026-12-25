@@ -22,11 +22,23 @@ function val(cell) {
   return v === null || v === undefined ? '' : v;
 }
 const str = v => String(v).trim();
-// Manche Exporte formatieren Zahlen als Datum: zurück in den gespeicherten Excel-Zahlenwert wandeln
-const serial = d => Math.round((d.getTime() / 864e5 + 25569) * 1e8) / 1e8;
-function num(v) {
+// Wurde der Report in Excel geöffnet (deutsches Format), sind Beträge mit 2 Nachkommastellen
+// teils zu Datumswerten geworden: "12.72" -> Dez. 1972, "12.05" -> 12. Mai. Hier zurückrechnen.
+// Liefert alle möglichen Ursprungswerte (meist genau einen).
+function fromDate(date, fileYear) {
+  const y = date.getUTCFullYear(), m = date.getUTCMonth() + 1, d = date.getUTCDate();
+  if (date.getTime() % 864e5) throw new Error('Betrag als Uhrzeit/Datum gespeichert, nicht lesbar: ' + date.toISOString());
+  const dayMonth = (d * 100 + m) / 100, monthYear = (m * 100 + (y % 100)) / 100;
+  if (d !== 1) return [dayMonth];
+  if (y !== fileYear) {
+    if (y % 100 > 0 && y % 100 <= 12) throw new Error('Datum statt Betrag, nicht eindeutig: ' + date.toISOString().slice(0, 10));
+    return [monthYear];
+  }
+  return [dayMonth, monthYear];
+}
+function num(v, fileYear) {
   if (typeof v === 'number') return v;
-  if (v instanceof Date) return serial(v);
+  if (v instanceof Date) return fromDate(v, fileYear)[0];
   let s = String(v).replace(/[\s\u00a0]/g, '');
   if (!s) return 0;
   if (s.includes(',') && !s.includes('.')) s = s.replace(',', '.');
@@ -65,7 +77,7 @@ async function parseReport(file) {
     rows.push(a);
   });
   const acc = { file, number: '', currency: '', broker: '', exported: '', deals: [], reportNet: null, reportGross: null };
-  let cols = null;
+  let cols = null, fileYear = new Date().getFullYear(), previous = 0;
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i];
     const first = str(r[0]);
@@ -74,16 +86,20 @@ async function parseReport(file) {
       const m = rest().match(/^(\d+)\s*\(([A-Z]{3})/);
       if (m) { acc.number = m[1]; acc.currency = m[2]; }
     } else if (/^(Company|Firma|Unternehmen|Broker):$/i.test(first)) acc.broker = rest();
-    else if (/^(Date|Datum):$/i.test(first)) acc.exported = rest();
+    else if (/^(Date|Datum):$/i.test(first)) {
+      const raw = r.slice(1).find(x => x instanceof Date);
+      if (raw) { acc.exported = iso(raw.getTime()).replace(/-/g, '.'); fileYear = raw.getUTCFullYear(); }
+      else { acc.exported = rest(); fileYear = Number(acc.exported.slice(0, 4)) || fileYear; }
+    }
 
     for (let k = 0; k < r.length; k++) {
       if (/^(Total Net Profit|Nettogewinn gesamt|Gesamter Nettogewinn|Nettogewinn):$/i.test(str(r[k]))) {
         const v = r.slice(k + 1).find(x => str(x) !== '' && str(x) !== str(r[k]));
-        if (v !== undefined) acc.reportNet = num(v);
+        if (v !== undefined) acc.reportNet = num(v, fileYear);
       }
       if (/^(Gross Profit|Bruttogewinn|Gesamtgewinn):$/i.test(str(r[k]))) {
         const v = r.slice(k + 1).find(x => str(x) !== '');
-        if (v !== undefined) acc.reportGross = num(v);
+        if (v !== undefined) acc.reportGross = num(v, fileYear);
       }
     }
     // Die Deals-Tabelle wird an ihrer Kopfzeile erkannt
@@ -103,12 +119,25 @@ async function parseReport(file) {
       continue;
     }
     const g = k => (k in cols ? r[cols[k]] : '');
-    acc.deals.push({
+    const options = k => (g(k) instanceof Date ? fromDate(g(k), fileYear) : [num(g(k))]);
+    const d = {
       id, t, symbol: str(g('symbol')), type: str(g('type')).toLowerCase(), dir: str(g('direction')).toLowerCase(),
-      volume: g('volume') instanceof Date ? String(serial(g('volume'))) : str(g('volume')), price: str(g('price')) === '' ? null : num(g('price')),
-      commission: num(g('commission')), fee: num(g('fee')), swap: num(g('swap')), profit: num(g('profit')),
-      balance: str(g('balance')) === '' ? null : num(g('balance')), comment: str(g('comment'))
-    });
+      volume: g('volume') instanceof Date ? String(num(g('volume'), fileYear)) : str(g('volume')),
+      price: str(g('price')) === '' ? null : num(g('price'), fileYear), comment: str(g('comment')),
+      repaired: ['commission', 'fee', 'swap', 'profit', 'balance'].some(k => g(k) instanceof Date)
+    };
+    // Bei mehrdeutigen Werten entscheidet, womit der Kontostand aufgeht
+    let best = null;
+    for (const commission of options('commission')) for (const fee of options('fee'))
+      for (const swap of options('swap')) for (const profit of options('profit'))
+        for (const balance of str(g('balance')) === '' ? [null] : options('balance')) {
+          const off = balance === null ? 0 : Math.abs(previous + commission + fee + swap + profit - balance);
+          if (!best || off < best.off) best = { off, commission, fee, swap, profit, balance };
+        }
+    const { off, ...values } = best;
+    Object.assign(d, values);
+    previous = d.balance ?? previous + d.commission + d.fee + d.swap + d.profit;
+    acc.deals.push(d);
   }
   if (!acc.number || !acc.currency) throw new Error('Keine MT5-Kontozeile gefunden (ist das ein "History"-Report?)');
   if (!acc.hasDeals) throw new Error('Keine Deals-Tabelle gefunden');
@@ -177,6 +206,8 @@ function evaluate(accounts, rates, { year, offset }) {
       const diff = gross - last.reportGross;
       if (Math.abs(diff) > 0.02) info.push(`Info: Brutto-Gewinn je Buchung ${gross.toFixed(2)} ${last.currency}, der Broker weist im Results-Block ${last.reportGross.toFixed(2)} aus (Differenz ${diff.toFixed(2)}, Brutto-Verlust entsprechend). Das Netto ist identisch.`);
     }
+    const repaired = group.reduce((x, a) => x + a.deals.filter(d => d.repaired).length, 0);
+    if (repaired) warn.push(`${repaired} Buchung(en) enthielten Datumswerte statt Beträge und wurden zurückgerechnet. Besser: Report direkt aus MT5 als Excel speichern und nicht neu speichern`);
     const sums = zero(), symbols = new Set(), rows = [], cash = [];
     const unknown = [];
     for (const d of [...map.values()].sort((a, b) => a.t - b.t || a.id.localeCompare(b.id))) {
@@ -212,13 +243,14 @@ function evaluate(accounts, rates, { year, offset }) {
       warn.push(`Export vom ${last.exported.slice(0, 10)}: spätere Buchungen aus ${year} fehlen eventuell`);
     for (const r of rows) detail.push(r);
     for (const c of cash) flows.push(c);
-    results.push({ acc: last, sums, symbols: [...symbols].sort() });
+    results.push({ acc: last, sums, symbols: [...symbols].sort(), excluded: err.length > 0 });
     checks.push({ acc: last, status: err.length ? 'ROT' : warn.length ? 'GELB' : 'GRÜN', notes: [...err, ...warn, ...info], problems: err.length + warn.length });
   }
   const have = new Set(results.map(r => r.acc.number));
   const missing = [...transferRefs].filter(n => !have.has(n)).sort();
   const total = zero();
-  for (const r of results) addInto(total, r.sums);
+  // Konten mit Status ROT fließen nicht in die Summen ein
+  for (const r of results) if (!r.excluded) addInto(total, r.sums);
   return { results, detail, flows, checks, missing, total, year, offset };
 }
 
@@ -261,8 +293,8 @@ async function writeWorkbook(res, info, failed, out) {
   money('Zeile 22: darin enthaltene Verluste ohne Aktien', Math.abs(t.loss + Math.min(t.cost, 0) + t.swapMinus));
   s.addRow([]);
   headRow(s, ['Konto', 'Broker', 'Basiswerte', 'Währung', 'Trades', 'Brutto-Gewinne €', 'Brutto-Verluste €', 'Kommission/Fees €', 'Swaps €', 'Netto €']);
-  for (const { acc, sums: a, symbols } of res.results) {
-    const r = s.addRow([acc.number, acc.broker, symbols.join(', ') || '–', acc.currency, a.n, a.gain, a.loss, a.cost, a.swapPlus + a.swapMinus, a.net]);
+  for (const { acc, sums: a, symbols, excluded } of res.results) {
+    const r = s.addRow([excluded ? acc.number + ' (ROT, nicht in Summe)' : acc.number, acc.broker, symbols.join(', ') || '–', acc.currency, a.n, a.gain, a.loss, a.cost, a.swapPlus + a.swapMinus, a.net]);
     r.alignment = { wrapText: true, vertical: 'top' };
     for (let k = 6; k <= 10; k++) r.getCell(k).numFmt = EUR;
   }
@@ -278,6 +310,8 @@ async function writeWorkbook(res, info, failed, out) {
     'Keine Steuerberatung. Zuordnung zu den Formularzeilen und Abzug der Swaps bitte fachlich prüfen lassen.'
   ];
   if (res.missing.length) notes.unshift(`ACHTUNG: In Überträgen genannte Konten ohne Export: ${res.missing.join(', ')}`);
+  const red = res.results.filter(r => r.excluded).map(r => r.acc.number);
+  if (red.length) notes.unshift(`ACHTUNG: Nicht in den Summen enthalten (Prüfung fehlgeschlagen): ${red.join(', ')}`);
   if (failed.length) notes.unshift(`ACHTUNG: Nicht ausgewertete Dateien: ${failed.map(f => f.name).join(', ')}`);
   for (const n of notes) {
     const r = s.addRow([n]); s.mergeCells(r.number, 1, r.number, 10);
