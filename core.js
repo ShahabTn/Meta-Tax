@@ -22,8 +22,11 @@ function val(cell) {
   return v === null || v === undefined ? '' : v;
 }
 const str = v => String(v).trim();
+// Manche Exporte formatieren Zahlen als Datum: zurück in den gespeicherten Excel-Zahlenwert wandeln
+const serial = d => Math.round((d.getTime() / 864e5 + 25569) * 1e8) / 1e8;
 function num(v) {
   if (typeof v === 'number') return v;
+  if (v instanceof Date) return serial(v);
   let s = String(v).replace(/[\s\u00a0]/g, '');
   if (!s) return 0;
   if (s.includes(',') && !s.includes('.')) s = s.replace(',', '.');
@@ -102,7 +105,7 @@ async function parseReport(file) {
     const g = k => (k in cols ? r[cols[k]] : '');
     acc.deals.push({
       id, t, symbol: str(g('symbol')), type: str(g('type')).toLowerCase(), dir: str(g('direction')).toLowerCase(),
-      volume: str(g('volume')), price: str(g('price')) === '' ? null : num(g('price')),
+      volume: g('volume') instanceof Date ? String(serial(g('volume'))) : str(g('volume')), price: str(g('price')) === '' ? null : num(g('price')),
       commission: num(g('commission')), fee: num(g('fee')), swap: num(g('swap')), profit: num(g('profit')),
       balance: str(g('balance')) === '' ? null : num(g('balance')), comment: str(g('comment'))
     });
