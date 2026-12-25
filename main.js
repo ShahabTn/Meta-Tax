@@ -24,7 +24,7 @@ ipcMain.handle('pick', async () => {
 });
 ipcMain.handle('clear', () => { files = []; return []; });
 ipcMain.handle('rates-info', () => ratesInfo());
-ipcMain.handle('rates-download', async () => {
+async function downloadRates() {
   try {
     const res = await fetch(ECB_URL, { signal: AbortSignal.timeout(30000) });
     if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -33,8 +33,17 @@ ipcMain.handle('rates-download', async () => {
     core.parseRates(csv);
     fs.writeFileSync(cache(), csv);
     return ratesInfo();
-  } catch (e) { return { ok: false, error: 'Laden fehlgeschlagen: ' + e.message }; }
-});
+  } catch (e) { return { ...ratesInfo(), error: 'Laden fehlgeschlagen: ' + e.message }; }
+}
+// Lädt nur, wenn die gespeicherten Kurse das Steuerjahr noch nicht abdecken
+async function ensureRates(year) {
+  const info = ratesInfo();
+  const needed = Math.min(Date.UTC(year, 11, 28), Date.now() - 5 * 864e5);
+  if (info.ok && Date.parse(info.until) >= needed) return info;
+  return downloadRates();
+}
+ipcMain.handle('rates-download', () => downloadRates());
+ipcMain.handle('rates-auto', (_e, year) => ensureRates(year));
 ipcMain.handle('rates-file', async () => {
   const r = await dialog.showOpenDialog(win, { title: 'eurofxref-hist.csv auswählen', properties: ['openFile'], filters: [{ name: 'CSV', extensions: ['csv'] }] });
   if (!r.filePaths.length) return ratesInfo();
@@ -48,7 +57,9 @@ ipcMain.handle('rates-file', async () => {
 ipcMain.handle('run', async (_e, o) => {
   try {
     if (!files.length) throw new Error('Bitte zuerst Dateien auswählen.');
-    if (!ratesInfo().ok) throw new Error('Bitte zuerst die EZB-Kurse laden.');
+    win.webContents.send('progress', 'Prüfe EZB-Kurse …');
+    const info = await ensureRates(o.year);
+    if (!info.ok) throw new Error((info.error || 'Keine EZB-Kurse vorhanden.') + ' Bitte Internetverbindung prüfen.');
     const rates = core.parseRates(fs.readFileSync(cache(), 'utf8'));
     const accounts = [], failed = [];
     for (let i = 0; i < files.length; i++) {
